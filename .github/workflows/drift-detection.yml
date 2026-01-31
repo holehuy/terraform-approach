@@ -1,0 +1,243 @@
+name: Drift Detection
+
+on:
+  schedule:
+    # Run daily at 2 AM UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      stack:
+        description: 'Specific stack to check (leave empty for all)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+  id-token: write
+
+env:
+  TF_VERSION: '1.6'
+  AWS_REGION: 'us-east-1'
+
+jobs:
+  discover-stacks:
+    name: Discover Stacks
+    runs-on: ubuntu-latest
+    outputs:
+      stacks: ${{ steps.discover.outputs.stacks }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Discover all stacks
+        id: discover
+        run: |
+          if [ -n "${{ github.event.inputs.stack }}" ]; then
+            # Use specified stack
+            STACKS='["${{ github.event.inputs.stack }}"]'
+          else
+            # Discover all stacks with backend.tf
+            STACKS=$(find stacks -name backend.tf -type f | \
+              sed 's|stacks/||' | \
+              sed 's|/backend.tf||' | \
+              jq -R -s -c 'split("\n") | map(select(length > 0))')
+          fi
+
+          echo "stacks=${STACKS}" >> $GITHUB_OUTPUT
+          echo "Stacks to check: ${STACKS}"
+
+  drift-check:
+    name: Drift Check - ${{ matrix.stack }}
+    needs: discover-stacks
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        stack: ${{ fromJson(needs.discover-stacks.outputs.stacks) }}
+      fail-fast: false
+      max-parallel: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        working-directory: stacks/${{ matrix.stack }}
+        run: |
+          terraform init \
+            -backend-config=../../../.terraform-backend/backend-config.tfvars \
+            -input=false
+
+      - name: Detect Drift
+        id: drift
+        working-directory: stacks/${{ matrix.stack }}
+        run: |
+          set +e  # Don't exit on error
+
+          # Run plan with detailed exit code
+          terraform plan -detailed-exitcode -no-color > plan_output.txt 2>&1
+          EXITCODE=$?
+
+          # Capture plan output
+          PLAN_OUTPUT=$(cat plan_output.txt)
+
+          # Exit code meanings:
+          # 0 = No changes (no drift)
+          # 1 = Error
+          # 2 = Changes detected (drift!)
+
+          if [ $EXITCODE -eq 0 ]; then
+            echo "drift_detected=false" >> $GITHUB_OUTPUT
+            echo "status=no-drift" >> $GITHUB_OUTPUT
+            echo "✅ No drift detected"
+          elif [ $EXITCODE -eq 2 ]; then
+            echo "drift_detected=true" >> $GITHUB_OUTPUT
+            echo "status=drift" >> $GITHUB_OUTPUT
+            echo "⚠️ DRIFT DETECTED!"
+
+            # Save drift details
+            echo "PLAN_OUTPUT<<EOF" >> $GITHUB_OUTPUT
+            echo "$PLAN_OUTPUT" >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+          else
+            echo "drift_detected=error" >> $GITHUB_OUTPUT
+            echo "status=error" >> $GITHUB_OUTPUT
+            echo "❌ Error during drift detection"
+
+            echo "PLAN_OUTPUT<<EOF" >> $GITHUB_OUTPUT
+            echo "$PLAN_OUTPUT" >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+          fi
+
+          # Clean up
+          rm -f plan_output.txt
+
+      - name: Create Issue on Drift
+        if: steps.drift.outputs.drift_detected == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const stack = '${{ matrix.stack }}';
+            const planOutput = `${{ steps.drift.outputs.PLAN_OUTPUT }}`;
+
+            // Check if issue already exists
+            const issues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: ['drift-detected', `stack:${stack}`]
+            });
+
+            const issueBody = `## Infrastructure Drift Detected
+
+            **Stack:** \`${stack}\`
+            **Detection Time:** ${new Date().toISOString()}
+            **Workflow:** [${context.workflow}](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})
+
+            ### Drift Summary
+
+            Infrastructure has drifted from the Terraform state. Manual changes may have been made outside of Terraform.
+
+            <details>
+            <summary>📋 Plan Output</summary>
+
+            \`\`\`terraform
+            ${planOutput}
+            \`\`\`
+
+            </details>
+
+            ### Recommended Actions
+
+            1. **Review the drift**: Check what resources have changed
+            2. **Investigate**: Determine why the drift occurred
+            3. **Remediate**: Either:
+               - Import changes into Terraform state, or
+               - Apply Terraform to revert unauthorized changes
+            4. **Document**: Update runbooks to prevent future drift
+
+            ### Commands
+
+            \`\`\`bash
+            # Review drift
+            cd stacks/${stack}
+            make plan STACK=${stack}
+
+            # Apply to fix drift
+            make apply STACK=${stack}
+            \`\`\`
+
+            ---
+            *This issue was automatically created by drift detection workflow.*`;
+
+            if (issues.data.length === 0) {
+              // Create new issue
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: `🚨 Drift Detected: ${stack}`,
+                body: issueBody,
+                labels: ['drift-detected', `stack:${stack}`, 'priority:high']
+              });
+            } else {
+              // Update existing issue
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issues.data[0].number,
+                body: `### Drift Still Present\n\nDetection Time: ${new Date().toISOString()}\n\n${issueBody}`
+              });
+            }
+
+      - name: Update Status
+        if: always()
+        run: |
+          STATUS="${{ steps.drift.outputs.status }}"
+          echo "### Drift Detection - \`${{ matrix.stack }}\`" >> $GITHUB_STEP_SUMMARY
+
+          if [ "$STATUS" == "no-drift" ]; then
+            echo "✅ No drift detected" >> $GITHUB_STEP_SUMMARY
+          elif [ "$STATUS" == "drift" ]; then
+            echo "⚠️ **DRIFT DETECTED** - Issue created" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "❌ Error during detection" >> $GITHUB_STEP_SUMMARY
+          fi
+
+  summary:
+    name: Drift Detection Summary
+    needs: [discover-stacks, drift-check]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summary
+        run: |
+          echo "## Drift Detection Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Date:** $(date -u)" >> $GITHUB_STEP_SUMMARY
+          echo "**Stacks Checked:** ${{ needs.discover-stacks.outputs.stacks }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Status:** ${{ needs.drift-check.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Check individual stack results above for details." >> $GITHUB_STEP_SUMMARY
+
+      # Optional: Send notification
+      # - name: Slack Notification
+      #   if: needs.drift-check.result == 'failure'
+      #   uses: slackapi/slack-github-action@v1
+      #   with:
+      #     webhook-url: ${{ secrets.SLACK_WEBHOOK }}
+      #     payload: |
+      #       {
+      #         "text": "⚠️ Drift detected in Terraform infrastructure"
+      #       }

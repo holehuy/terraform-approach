@@ -1,0 +1,314 @@
+name: Blue/Green Promotion
+
+on:
+  workflow_dispatch:
+    inputs:
+      tenant:
+        description: 'Tenant name (e.g., tenant-a)'
+        required: true
+        type: string
+      environment:
+        description: 'Environment (prod/staging)'
+        required: true
+        type: choice
+        options:
+          - prod
+          - staging
+      source_color:
+        description: 'Source deployment (current active)'
+        required: true
+        type: choice
+        options:
+          - blue
+          - green
+      target_color:
+        description: 'Target deployment (to activate)'
+        required: true
+        type: choice
+        options:
+          - blue
+          - green
+      strategy:
+        description: 'Promotion strategy'
+        required: true
+        type: choice
+        options:
+          - validate-only
+          - deploy-target
+          - full-cutover
+        default: 'validate-only'
+
+permissions:
+  contents: read
+  id-token: write
+  issues: write
+
+env:
+  TF_VERSION: '1.6'
+  AWS_REGION: 'us-east-1'
+
+jobs:
+  validate-inputs:
+    name: Validate Promotion Request
+    runs-on: ubuntu-latest
+    outputs:
+      source_stack: ${{ steps.validate.outputs.source_stack }}
+      target_stack: ${{ steps.validate.outputs.target_stack }}
+    steps:
+      - name: Validate inputs
+        id: validate
+        run: |
+          # Validate colors are different
+          if [ "${{ github.event.inputs.source_color }}" == "${{ github.event.inputs.target_color }}" ]; then
+            echo "❌ Error: Source and target colors must be different"
+            exit 1
+          fi
+
+          # Build stack paths
+          SOURCE_STACK="tenants/${{ github.event.inputs.tenant }}/${{ github.event.inputs.environment }}/${{ github.event.inputs.source_color }}"
+          TARGET_STACK="tenants/${{ github.event.inputs.tenant }}/${{ github.event.inputs.environment }}/${{ github.event.inputs.target_color }}"
+
+          echo "source_stack=${SOURCE_STACK}" >> $GITHUB_OUTPUT
+          echo "target_stack=${TARGET_STACK}" >> $GITHUB_OUTPUT
+
+          echo "### Promotion Plan" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Tenant**: ${{ github.event.inputs.tenant }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Environment**: ${{ github.event.inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Source (current)**: ${{ github.event.inputs.source_color }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Target (new)**: ${{ github.event.inputs.target_color }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Strategy**: ${{ github.event.inputs.strategy }}" >> $GITHUB_STEP_SUMMARY
+
+  validate-target:
+    name: Validate Target Deployment
+    needs: validate-inputs
+    runs-on: ubuntu-latest
+    outputs:
+      target_healthy: ${{ steps.health.outputs.healthy }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check Target Stack
+        working-directory: stacks/${{ needs.validate-inputs.outputs.target_stack }}
+        run: |
+          terraform init \
+            -backend-config=../../../../../.terraform-backend/backend-config.tfvars \
+            -input=false
+
+          # Get outputs
+          terraform output -json > outputs.json
+
+          echo "### Target Stack Outputs" >> $GITHUB_STEP_SUMMARY
+          cat outputs.json | jq '.' >> $GITHUB_STEP_SUMMARY
+
+      - name: Health Check Target
+        id: health
+        run: |
+          # Parse ALB DNS from outputs
+          ALB_DNS=$(cat stacks/${{ needs.validate-inputs.outputs.target_stack }}/outputs.json | jq -r '.alb_dns_name.value')
+
+          if [ -z "$ALB_DNS" ] || [ "$ALB_DNS" == "null" ]; then
+            echo "❌ Cannot find ALB DNS in outputs"
+            echo "healthy=false" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          echo "Testing: http://${ALB_DNS}"
+
+          # Health check
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://${ALB_DNS}/" || echo "000")
+
+          echo "HTTP Response Code: ${HTTP_CODE}"
+
+          if [ "$HTTP_CODE" -ge "200" ] && [ "$HTTP_CODE" -lt "400" ]; then
+            echo "✅ Target is healthy"
+            echo "healthy=true" >> $GITHUB_OUTPUT
+          else
+            echo "❌ Target is unhealthy (HTTP ${HTTP_CODE})"
+            echo "healthy=false" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+  deploy-target:
+    name: Deploy Target Deployment
+    needs: [validate-inputs, validate-target]
+    if: |
+      github.event.inputs.strategy == 'deploy-target' ||
+      github.event.inputs.strategy == 'full-cutover'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Apply Target
+        working-directory: stacks/${{ needs.validate-inputs.outputs.target_stack }}
+        run: |
+          terraform init \
+            -backend-config=../../../../../.terraform-backend/backend-config.tfvars \
+            -input=false
+
+          terraform plan -out=tfplan
+
+          terraform apply -auto-approve tfplan
+
+      - name: Wait for Stabilization
+        run: |
+          echo "⏳ Waiting 60 seconds for target to stabilize..."
+          sleep 60
+
+      - name: Verify Target Health
+        run: |
+          # Re-run health checks
+          cd stacks/${{ needs.validate-inputs.outputs.target_stack }}
+          terraform output -json > outputs.json
+
+          ALB_DNS=$(cat outputs.json | jq -r '.alb_dns_name.value')
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://${ALB_DNS}/" || echo "000")
+
+          if [ "$HTTP_CODE" -ge "200" ] && [ "$HTTP_CODE" -lt "400" ]; then
+            echo "✅ Target deployment verified"
+          else
+            echo "❌ Target deployment failed verification"
+            exit 1
+          fi
+
+  cutover:
+    name: Traffic Cutover
+    needs: [validate-inputs, validate-target, deploy-target]
+    if: github.event.inputs.strategy == 'full-cutover'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Manual Approval
+        uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ github.TOKEN }}
+          approvers: ${{ vars.TERRAFORM_APPROVERS }}
+          minimum-approvals: 2  # Require 2 approvals for production cutover
+          issue-title: "🚦 Blue/Green Cutover Approval - ${{ github.event.inputs.tenant }}/${{ github.event.inputs.environment }}"
+          issue-body: |
+            ## Blue/Green Cutover Approval Required
+
+            **Tenant**: ${{ github.event.inputs.tenant }}
+            **Environment**: ${{ github.event.inputs.environment }}
+            **Current**: ${{ github.event.inputs.source_color }}
+            **New**: ${{ github.event.inputs.target_color }}
+
+            ### Pre-cutover Checklist
+            - [ ] Target deployment is healthy
+            - [ ] All tests passed
+            - [ ] Monitoring dashboards reviewed
+            - [ ] Rollback plan confirmed
+            - [ ] Stakeholders notified
+
+            ### Cutover Actions
+            This will:
+            1. Update DNS/Load Balancer to point to ${{ github.event.inputs.target_color }}
+            2. Monitor traffic shift
+            3. Keep ${{ github.event.inputs.source_color }} running for rollback
+
+            **Approve to proceed with cutover.**
+
+      - name: Update Traffic Routing
+        run: |
+          echo "🔄 Updating traffic routing..."
+          echo "This is where you would update Route53, ALB listener rules, or other routing"
+          echo ""
+          echo "Example actions:"
+          echo "  - Update Route53 weighted records"
+          echo "  - Modify ALB listener rules"
+          echo "  - Update API Gateway stages"
+          echo "  - Change CloudFront distribution origin"
+          echo ""
+          echo "⚠️ Implement based on your specific routing strategy"
+
+          # Example: Update Route53 weighted record
+          # aws route53 change-resource-record-sets \
+          #   --hosted-zone-id ZONE_ID \
+          #   --change-batch file://route53-change.json
+
+      - name: Monitor Cutover
+        run: |
+          echo "📊 Monitoring cutover for 5 minutes..."
+
+          for i in {1..10}; do
+            echo "Check $i/10..."
+            # Add monitoring checks here
+            # - Check error rates
+            # - Check response times
+            # - Check CloudWatch metrics
+            sleep 30
+          done
+
+          echo "✅ Cutover monitoring complete"
+
+  cleanup-source:
+    name: Scale Down Source (Optional)
+    needs: [validate-inputs, cutover]
+    if: |
+      always() &&
+      github.event.inputs.strategy == 'full-cutover' &&
+      needs.cutover.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Approval to Scale Down Source
+        uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ github.TOKEN }}
+          approvers: ${{ vars.TERRAFORM_APPROVERS }}
+          minimum-approvals: 1
+          issue-title: "Scale Down Source Deployment - ${{ github.event.inputs.source_color }}"
+          issue-body: |
+            Cutover to ${{ github.event.inputs.target_color }} was successful.
+
+            Approve to scale down ${{ github.event.inputs.source_color }} deployment (for cost savings).
+
+            Note: You can still roll back by scaling up ${{ github.event.inputs.source_color }}.
+
+      - name: Scale Down Source
+        run: |
+          echo "📉 Scaling down source deployment..."
+          echo "This would reduce ECS desired count to 1 (or 0)"
+          # Add scale-down logic here
+
+  summary:
+    name: Promotion Summary
+    needs: [validate-inputs, validate-target, deploy-target, cutover, cleanup-source]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create Summary
+        run: |
+          echo "## Blue/Green Promotion Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Tenant**: ${{ github.event.inputs.tenant }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment**: ${{ github.event.inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Strategy**: ${{ github.event.inputs.strategy }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Results" >> $GITHUB_STEP_SUMMARY
+          echo "- Validation: ${{ needs.validate-target.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Deploy Target: ${{ needs.deploy-target.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Cutover: ${{ needs.cutover.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Cleanup: ${{ needs.cleanup-source.result }}" >> $GITHUB_STEP_SUMMARY

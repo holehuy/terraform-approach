@@ -1,0 +1,183 @@
+name: Terraform Apply
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'stacks/**'
+      - 'modules/**'
+  workflow_dispatch:
+    inputs:
+      stack:
+        description: 'Stack to apply (e.g., shared/global)'
+        required: true
+        type: string
+      auto_approve:
+        description: 'Auto-approve apply (use with caution!)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  TF_VERSION: '1.6'
+  AWS_REGION: 'us-east-1'
+
+jobs:
+  detect-changes:
+    name: Detect Changed Stacks
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      stacks: ${{ steps.detect.outputs.stacks }}
+      has_changes: ${{ steps.detect.outputs.has_changes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect changed stacks
+        id: detect
+        run: |
+          # Get changed files in the last commit
+          CHANGED_FILES=$(git diff --name-only HEAD^ HEAD)
+
+          # Find unique stack directories
+          STACKS=$(echo "$CHANGED_FILES" | \
+            grep -E '^stacks/' | \
+            grep -E '\.(tf|tfvars)$' | \
+            sed 's|^stacks/||' | \
+            sed 's|/[^/]*$||' | \
+            sort -u | \
+            jq -R -s -c 'split("\n") | map(select(length > 0))')
+
+          echo "stacks=${STACKS}" >> $GITHUB_OUTPUT
+
+          if [ "$STACKS" != "[]" ]; then
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+          fi
+
+  apply:
+    name: Apply - ${{ matrix.stack }}
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: |
+      always() &&
+      (needs.detect-changes.outputs.has_changes == 'true' || github.event_name == 'workflow_dispatch')
+    strategy:
+      matrix:
+        stack: ${{ github.event_name == 'workflow_dispatch' && fromJson(format('["{0}"]', github.event.inputs.stack)) || fromJson(needs.detect-changes.outputs.stacks) }}
+      max-parallel: 1  # Apply one stack at a time for safety
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        id: init
+        working-directory: stacks/${{ matrix.stack }}
+        run: |
+          terraform init \
+            -backend-config=../../../.terraform-backend/backend-config.tfvars \
+            -input=false
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: stacks/${{ matrix.stack }}
+        run: |
+          terraform plan \
+            -input=false \
+            -out=tfplan \
+            -detailed-exitcode || EXITCODE=$?
+
+          # Exit code 0: No changes
+          # Exit code 1: Error
+          # Exit code 2: Changes present
+          if [ $EXITCODE -eq 0 ]; then
+            echo "no_changes=true" >> $GITHUB_OUTPUT
+            echo "No changes detected"
+          elif [ $EXITCODE -eq 2 ]; then
+            echo "no_changes=false" >> $GITHUB_OUTPUT
+            echo "Changes detected"
+          else
+            echo "Plan failed"
+            exit 1
+          fi
+
+      - name: Approval Gate
+        if: |
+          steps.plan.outputs.no_changes != 'true' &&
+          github.event.inputs.auto_approve != 'true' &&
+          github.event_name != 'workflow_dispatch'
+        uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ github.TOKEN }}
+          approvers: ${{ vars.TERRAFORM_APPROVERS }}
+          minimum-approvals: 1
+          issue-title: "Terraform Apply Approval - ${{ matrix.stack }}"
+          issue-body: |
+            Please review and approve the Terraform apply for stack: `${{ matrix.stack }}`
+
+            **Workflow**: ${{ github.workflow }}
+            **Run**: ${{ github.run_id }}
+
+            Review the plan output in the workflow logs before approving.
+
+      - name: Terraform Apply
+        if: steps.plan.outputs.no_changes != 'true'
+        working-directory: stacks/${{ matrix.stack }}
+        run: |
+          terraform apply \
+            -input=false \
+            tfplan
+
+      - name: Terraform Output
+        if: steps.plan.outputs.no_changes != 'true'
+        working-directory: stacks/${{ matrix.stack }}
+        run: terraform output -json
+
+      - name: Cleanup Plan File
+        if: always()
+        working-directory: stacks/${{ matrix.stack }}
+        run: rm -f tfplan
+
+  notify:
+    name: Notify Results
+    needs: apply
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send notification
+        run: |
+          echo "### Terraform Apply Results" >> $GITHUB_STEP_SUMMARY
+          echo "Status: ${{ needs.apply.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "Workflow: ${{ github.workflow }}" >> $GITHUB_STEP_SUMMARY
+          echo "Triggered by: ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+
+      # Add Slack/Discord/Email notification here if needed
+      # - name: Slack Notification
+      #   uses: slackapi/slack-github-action@v1
+      #   with:
+      #     webhook-url: ${{ secrets.SLACK_WEBHOOK }}
+      #     payload: |
+      #       {
+      #         "text": "Terraform Apply ${{ needs.apply.result }}"
+      #       }
